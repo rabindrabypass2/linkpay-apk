@@ -39,9 +39,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.Locale;
 import java.util.Random;
 
@@ -170,6 +174,7 @@ public class MainActivity extends AppCompatActivity {
     private volatile boolean mainFrameError = false;
     private String currentIp = "...";
     private volatile String previousIp = "";
+    private volatile String lastLocalIp = "";
 
     private final Runnable watchdogRunnable = () -> {
         if (!isRotating && !isDestinationTriggering && !isResetting) {
@@ -365,13 +370,13 @@ public class MainActivity extends AppCompatActivity {
         });
 
         btnInternet.setOnClickListener(v -> startInternetReset());
-        btnReload.setOnClickListener(v -> refreshIpAndLoad(true));
+        btnReload.setOnClickListener(v -> refreshIpAndLoad(true, true));
 
         checkRootAccess();
 
         tvStatus.setTextColor(Color.parseColor("#00E676"));
         tvStatus.setText("Loading...");
-        refreshIpAndLoad(true);
+        refreshIpAndLoad(true, true);
     }
 
     @Override
@@ -464,7 +469,7 @@ public class MainActivity extends AppCompatActivity {
             tvStatus.setTextColor(Color.parseColor("#FFA500"));
             tvStatus.setText("Search Gate! Auto Refreshing...");
             Toast.makeText(MainActivity.this, "Search Gate Detected! Refreshing...", Toast.LENGTH_SHORT).show();
-            refreshIpAndLoad(true);
+            refreshIpAndLoad(true, true);
             mainHandler.postDelayed(() -> isAutoReloading = false, 3000);
         });
     }
@@ -548,8 +553,43 @@ public class MainActivity extends AppCompatActivity {
         return false;
     }
 
+    private boolean isValidIpv4(String ip) {
+        if (ip == null) return false;
+        String[] parts = ip.trim().split("\\.");
+        if (parts.length != 4) return false;
+        try {
+            for (String part : parts) {
+                if (part.isEmpty() || part.length() > 3) return false;
+                int v = Integer.parseInt(part);
+                if (v < 0 || v > 255) return false;
+            }
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private String getCellularLocalIp() {
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            if (ifaces == null) return "";
+            for (NetworkInterface nif : Collections.list(ifaces)) {
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName().toLowerCase(Locale.ROOT);
+                if (!(name.startsWith("ccmni") || name.startsWith("rmnet"))) continue;
+                for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        String host = addr.getHostAddress();
+                        if (isValidIpv4(host)) return host;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
     // Hotspot-safe cellular RAT cycle with svc data fallback (never touches Airplane Mode)
-    private void runInternetCycleRoot(int dwellMs, boolean randomizeAndroidId) {
+    private void runInternetCycleRoot(int dwellMs, boolean randomizeAndroidId, boolean alsoToggleData) {
         StringBuilder script = new StringBuilder();
         script.append("SUB=$(dumpsys isub 2>/dev/null | sed -n 's/.*defaultDataSubId=\\([0-9]*\\).*/\\1/p' | head -n 1)\n");
         script.append("LINE=$(dumpsys isub 2>/dev/null | grep \"id=${SUB:-1} \" | head -n 1)\n");
@@ -557,7 +597,7 @@ public class MainActivity extends AppCompatActivity {
         script.append("MASK=$(echo \"$LINE\" | sed -n 's/.*user=\\([0-9]*\\).*/\\1/p')\n");
         script.append("[ -z \"$SLOT\" ] && SLOT=0\n");
         script.append("ORIG_BIN=\"\"\n");
-        script.append("if [ -n \"$MASK\" ] && [ \"$MASK\" -gt 0 ] 2>/dev/null; then\n");
+        script.append("if [ -n \"$MASK\" ] && [ \"$MASK\" -ge 65536 ] 2>/dev/null; then\n");
         script.append("  V=$MASK\n");
         script.append("  while [ \"$V\" -gt 0 ]; do\n");
         script.append("    ORIG_BIN=\"$((V & 1))$ORIG_BIN\"\n");
@@ -580,9 +620,15 @@ public class MainActivity extends AppCompatActivity {
                     .append("rm -f /data/data/com.google.android.gms/shared_prefs/adid_settings.xml\n");
         }
         String dwellSec = String.format(Locale.US, "%.1f", dwellMs / 1000.0);
+        if (alsoToggleData) {
+            script.append("svc data disable >/dev/null 2>&1\n");
+        }
         script.append("if cmd phone set-allowed-network-types-for-users -s \"$SLOT\" 00001011101111111111 >/dev/null 2>&1; then\n");
         script.append("  sleep ").append(dwellSec).append("\n");
         script.append("  cmd phone set-allowed-network-types-for-users -s \"$SLOT\" \"$ORIG_BIN\" >/dev/null 2>&1\n");
+        if (alsoToggleData) {
+            script.append("  svc data enable >/dev/null 2>&1\n");
+        }
         script.append("else\n");
         script.append("  svc data disable >/dev/null 2>&1\n");
         script.append("  sleep ").append(dwellSec).append("\n");
@@ -600,6 +646,9 @@ public class MainActivity extends AppCompatActivity {
         isHandlingError = false;
         disarmWatchdog();
 
+        final String prevPub = isValidIpv4(previousIp) ? previousIp : (isValidIpv4(currentIp) ? currentIp : "");
+        final String prevLoc = !lastLocalIp.isEmpty() ? lastLocalIp : getCellularLocalIp();
+
         mainHandler.post(() -> {
             setButtonsEnabled(false);
             progressBar.setVisibility(View.VISIBLE);
@@ -608,41 +657,49 @@ public class MainActivity extends AppCompatActivity {
         });
 
         new Thread(() -> {
-            runInternetCycleRoot(1800, true);
+            runInternetCycleRoot(2400, true, false);
             mainHandler.post(() -> tvStatus.setText("Reconnecting 4G..."));
 
-            boolean connected = false;
             for (int i = 0; i < 45; i++) {
                 try { Thread.sleep(500); } catch (InterruptedException ignored) {}
-                if (isInternetAvailable()) {
-                    connected = true;
-                    break;
-                }
+                if (isInternetAvailable()) break;
             }
-            if (!connected) {
-                mainHandler.post(() -> tvStatus.setText("Awaiting 4G..."));
-                try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
-            } else {
-                try { Thread.sleep(500); } catch (InterruptedException ignored) {}
-            }
+            try { Thread.sleep(900); } catch (InterruptedException ignored) {}
 
+            String newLoc = getCellularLocalIp();
             String newIp = fetchPublicIp();
-            for (int ipRetry = 1; ipRetry <= 2; ipRetry++) {
-                if (previousIp.isEmpty() || previousIp.equals("...") || previousIp.equals("Connected") || !newIp.equals(previousIp)) {
-                    break;
-                }
-                final int retryNum = ipRetry;
-                mainHandler.post(() -> tvStatus.setText("Same IP! Retrying (" + retryNum + "/2)..."));
-                runInternetCycleRoot(2400, false);
-                for (int i = 0; i < 40; i++) {
-                    try { Thread.sleep(500); } catch (InterruptedException ignored) {}
-                    if (isInternetAvailable()) break;
-                }
-                try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+            if (!isValidIpv4(newIp)) {
+                try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
                 newIp = fetchPublicIp();
             }
 
-            previousIp = newIp;
+            int[] retryDwells = new int[]{2800, 3400, 3800, 4200};
+            for (int ipRetry = 1; ipRetry <= retryDwells.length; ipRetry++) {
+                boolean pubValid = isValidIpv4(newIp);
+                boolean pubChanged = pubValid && (prevPub.isEmpty() || !newIp.equals(prevPub));
+                boolean locUnchanged = !prevLoc.isEmpty() && !newLoc.isEmpty() && newLoc.equals(prevLoc);
+                if (pubChanged && !locUnchanged) {
+                    break;
+                }
+                final int retryNum = ipRetry;
+                final String reason = !pubValid ? "IP Check Retry" : "Same IP! Retrying";
+                mainHandler.post(() -> tvStatus.setText(reason + " (" + retryNum + "/" + retryDwells.length + ")..."));
+                runInternetCycleRoot(retryDwells[ipRetry - 1], false, ipRetry >= 2);
+                for (int i = 0; i < 45; i++) {
+                    try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                    if (isInternetAvailable()) break;
+                }
+                try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+                newLoc = getCellularLocalIp();
+                newIp = fetchPublicIp();
+            }
+
+            if (isValidIpv4(newIp)) {
+                previousIp = newIp;
+            }
+            if (!newLoc.isEmpty()) {
+                lastLocalIp = newLoc;
+            }
             final String finalIp = newIp;
             mainHandler.post(() -> {
                 currentIp = finalIp;
@@ -650,7 +707,7 @@ public class MainActivity extends AppCompatActivity {
                 Toast.makeText(MainActivity.this, "New IP: " + finalIp, Toast.LENGTH_SHORT).show();
                 isRotating = false;
                 setButtonsEnabled(true);
-                refreshIpAndLoad(true);
+                refreshIpAndLoad(true, false);
             });
         }).start();
     }
@@ -686,7 +743,7 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) {}
     }
 
-    private void refreshIpAndLoad(boolean reloadWeb) {
+    private void refreshIpAndLoad(boolean reloadWeb, boolean fetchIp) {
         wipeSession();
         armWatchdog();
 
@@ -704,35 +761,42 @@ public class MainActivity extends AppCompatActivity {
             webView.loadUrl(TARGET_URL);
         }
 
-        new Thread(() -> {
-            String ip = fetchPublicIp();
-            mainHandler.post(() -> {
-                currentIp = ip;
-                if (!"Connected".equals(ip) && !"...".equals(ip)) {
-                    previousIp = ip;
-                }
-                tvIp.setText("IP: " + currentIp);
-            });
-        }).start();
+        if (fetchIp) {
+            new Thread(() -> {
+                String loc = getCellularLocalIp();
+                String ip = fetchPublicIp();
+                mainHandler.post(() -> {
+                    if (!loc.isEmpty()) lastLocalIp = loc;
+                    currentIp = ip;
+                    if (isValidIpv4(ip)) {
+                        previousIp = ip;
+                    }
+                    tvIp.setText("IP: " + currentIp);
+                });
+            }).start();
+        }
     }
 
     private String fetchPublicIp() {
         String[] endpoints = new String[]{
+                "http://api.ipify.org",
                 "https://api.ipify.org",
+                "http://icanhazip.com",
                 "https://icanhazip.com",
+                "http://ifconfig.me/ip",
                 "https://checkip.amazonaws.com"
         };
         for (String ep : endpoints) {
             try {
                 URL url = new URL(ep);
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setConnectTimeout(2500);
-                conn.setReadTimeout(2500);
+                conn.setConnectTimeout(3500);
+                conn.setReadTimeout(3500);
                 if (conn.getResponseCode() == 200) {
                     BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream()));
                     String ip = r.readLine();
                     r.close();
-                    if (ip != null && !ip.trim().isEmpty()) {
+                    if (ip != null && isValidIpv4(ip.trim())) {
                         return ip.trim();
                     }
                 }
