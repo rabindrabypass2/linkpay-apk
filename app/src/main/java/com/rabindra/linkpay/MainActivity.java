@@ -175,6 +175,10 @@ public class MainActivity extends AppCompatActivity {
     private String currentIp = "...";
     private volatile String previousIp = "";
     private volatile String lastLocalIp = "";
+    private final java.util.List<String> recentIps = new java.util.ArrayList<>();
+    private volatile int connectionErrorStreak = 0;
+    private volatile int serverErrorStreak = 0;
+    private volatile boolean rootDenied = false;
 
     private final Runnable watchdogRunnable = () -> {
         if (!isRotating && !isDestinationTriggering && !isResetting) {
@@ -307,14 +311,14 @@ public class MainActivity extends AppCompatActivity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
                 mainFrameError = false;
-                if (url != null && !"about:blank".equals(url)) {
-                    if (!currentSpoofJs.isEmpty()) {
-                        view.evaluateJavascript(currentSpoofJs, null);
-                    }
-                    String lower = url.toLowerCase(Locale.ROOT);
-                    if (lower.contains("google.com/search") || lower.contains("google.co.in/search") || lower.contains("koekke.net")) {
-                        triggerSearchGateReload();
-                    }
+                if (isKnownRogueAdUrl(url)) {
+                    return;
+                }
+                if (checkAndHandleDestination(url)) {
+                    return;
+                }
+                if (!currentSpoofJs.isEmpty()) {
+                    view.evaluateJavascript(currentSpoofJs, null);
                 }
             }
 
@@ -331,10 +335,10 @@ public class MainActivity extends AppCompatActivity {
                 if (isKnownRogueAdUrl(url)) {
                     return;
                 }
-                if (url.toLowerCase(Locale.ROOT).contains("mediafire.com")) {
-                    triggerDestinationCycle();
+                if (checkAndHandleDestination(url)) {
                     return;
                 }
+                serverErrorStreak = 0;
                 tvStatus.setTextColor(Color.parseColor("#00E676"));
                 tvStatus.setText("Running");
                 if (!bypassScript.isEmpty()) {
@@ -346,6 +350,10 @@ public class MainActivity extends AppCompatActivity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
                 if (request != null && request.isForMainFrame()) {
+                    String failingUrl = request.getUrl() != null ? request.getUrl().toString() : "";
+                    if (checkAndHandleDestination(failingUrl)) {
+                        return;
+                    }
                     mainFrameError = true;
                     handleConnectionError();
                 }
@@ -355,12 +363,23 @@ public class MainActivity extends AppCompatActivity {
             public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
                 super.onReceivedHttpError(view, request, errorResponse);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request != null && request.isForMainFrame() && errorResponse != null) {
+                    String errUrl = request.getUrl() != null ? request.getUrl().toString() : "";
+                    if (checkAndHandleDestination(errUrl)) {
+                        return;
+                    }
                     int code = errorResponse.getStatusCode();
                     if ((code >= 520 && code <= 526) || code == 502 || code == 503 || code == 504) {
+                        serverErrorStreak++;
+                        android.util.Log.w("LinkPayRot", "http_error=" + code + " streak=" + serverErrorStreak + " url=" + errUrl);
+                        if (serverErrorStreak >= 3) {
+                            serverErrorStreak = 0;
+                            triggerResetCycle();
+                            return;
+                        }
                         tvStatus.setTextColor(Color.parseColor("#FFA500"));
                         tvStatus.setText("HTTP " + code + ", reloading...");
                         mainHandler.postDelayed(() -> {
-                            if (!isRotating && !isResetting && webView != null) {
+                            if (!isRotating && !isResetting && !isDestinationTriggering && webView != null) {
                                 webView.reload();
                             }
                         }, 2000);
@@ -422,9 +441,23 @@ public class MainActivity extends AppCompatActivity {
                 || lower.contains("adsterra") || lower.contains("monetag");
     }
 
+    private boolean checkAndHandleDestination(String url) {
+        if (url == null) return false;
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (lower.contains("mediafire.com")) {
+            android.util.Log.i("LinkPayRot", "destination_detected url=" + url);
+            triggerDestinationCycle();
+            return true;
+        }
+        return false;
+    }
+
     private boolean handleUrl(String url) {
         if (url == null) return true;
         String lower = url.toLowerCase(Locale.ROOT);
+        if (checkAndHandleDestination(url)) {
+            return true;
+        }
         if (lower.contains("google.com/search") || lower.contains("google.co.in/search") || lower.contains("koekke.net")) {
             triggerSearchGateReload();
             return true;
@@ -438,6 +471,15 @@ public class MainActivity extends AppCompatActivity {
     private void handleConnectionError() {
         if (isHandlingError || isRotating || isResetting || isDestinationTriggering) return;
         isHandlingError = true;
+        connectionErrorStreak++;
+        android.util.Log.w("LinkPayRot", "connection_error streak=" + connectionErrorStreak);
+
+        if (connectionErrorStreak >= 2) {
+            isHandlingError = false;
+            connectionErrorStreak = 0;
+            triggerResetCycle();
+            return;
+        }
 
         mainHandler.post(() -> {
             tvStatus.setTextColor(Color.parseColor("#FFA500"));
@@ -452,7 +494,7 @@ public class MainActivity extends AppCompatActivity {
             try { Thread.sleep(500); } catch (InterruptedException ignored) {}
             mainHandler.post(() -> {
                 isHandlingError = false;
-                if (!isRotating && !isResetting && webView != null) {
+                if (!isRotating && !isResetting && !isDestinationTriggering && webView != null) {
                     tvStatus.setTextColor(Color.parseColor("#00E676"));
                     tvStatus.setText("Reloading...");
                     webView.loadUrl(TARGET_URL);
@@ -464,13 +506,16 @@ public class MainActivity extends AppCompatActivity {
     private synchronized void triggerSearchGateReload() {
         if (isRotating || isAutoReloading || isResetting || isDestinationTriggering) return;
         isAutoReloading = true;
+        android.util.Log.w("LinkPayRot", "search_gate_detected -> rotating IP");
 
         mainHandler.post(() -> {
             tvStatus.setTextColor(Color.parseColor("#FFA500"));
-            tvStatus.setText("Search Gate! Auto Refreshing...");
-            Toast.makeText(MainActivity.this, "Search Gate Detected! Refreshing...", Toast.LENGTH_SHORT).show();
-            refreshIpAndLoad(true, true);
-            mainHandler.postDelayed(() -> isAutoReloading = false, 3000);
+            tvStatus.setText("Search Gate! Rotating IP...");
+            Toast.makeText(MainActivity.this, "Search Gate Detected! Rotating IP...", Toast.LENGTH_SHORT).show();
+            mainHandler.postDelayed(() -> {
+                isAutoReloading = false;
+                triggerResetCycle();
+            }, 800);
         });
     }
 
@@ -499,9 +544,17 @@ public class MainActivity extends AppCompatActivity {
     private synchronized void triggerDestinationCycle() {
         if (isRotating || isDestinationTriggering || isResetting) return;
         isDestinationTriggering = true;
+        connectionErrorStreak = 0;
+        serverErrorStreak = 0;
         disarmWatchdog();
 
         mainHandler.post(() -> {
+            try {
+                if (webView != null) {
+                    webView.stopLoading();
+                    webView.loadUrl("about:blank");
+                }
+            } catch (Exception ignored) {}
             tvStatus.setTextColor(Color.parseColor("#00E676"));
             tvStatus.setText("Destination Reached! Rotating IP...");
             Toast.makeText(MainActivity.this, "Destination Reached! Rotating IP...", Toast.LENGTH_SHORT).show();
@@ -509,7 +562,7 @@ public class MainActivity extends AppCompatActivity {
                 isDestinationTriggering = false;
                 wipeSession();
                 startInternetReset();
-            }, 2000);
+            }, 1200);
         });
     }
 
@@ -576,11 +629,12 @@ public class MainActivity extends AppCompatActivity {
             for (NetworkInterface nif : Collections.list(ifaces)) {
                 if (!nif.isUp() || nif.isLoopback()) continue;
                 String name = nif.getName().toLowerCase(Locale.ROOT);
+                if (name.startsWith("v4-")) continue;
                 if (!(name.startsWith("ccmni") || name.startsWith("rmnet"))) continue;
                 for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
                     if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
                         String host = addr.getHostAddress();
-                        if (isValidIpv4(host)) return host;
+                        if (isValidIpv4(host) && !host.startsWith("192.0.0.")) return host;
                     }
                 }
             }
@@ -589,7 +643,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // Hotspot-safe cellular RAT cycle with svc data fallback (never touches Airplane Mode)
-    private void runInternetCycleRoot(int dwellMs, boolean randomizeAndroidId, boolean alsoToggleData) {
+    private boolean runInternetCycleRoot(int dwellMs, boolean randomizeAndroidId, boolean alsoToggleData) {
         StringBuilder script = new StringBuilder();
         script.append("SUB=$(dumpsys isub 2>/dev/null | sed -n 's/.*defaultDataSubId=\\([0-9]*\\).*/\\1/p' | head -n 1)\n");
         script.append("LINE=$(dumpsys isub 2>/dev/null | grep \"id=${SUB:-1} \" | head -n 1)\n");
@@ -634,7 +688,26 @@ public class MainActivity extends AppCompatActivity {
         script.append("  sleep ").append(dwellSec).append("\n");
         script.append("  svc data enable >/dev/null 2>&1\n");
         script.append("fi\n");
-        runRootCommand(script.toString());
+        boolean ok = runRootCommand(script.toString());
+        android.util.Log.i("LinkPayRot", "cycle_root ok=" + ok + " dwell=" + dwellMs + " aid=" + randomizeAndroidId + " data=" + alsoToggleData);
+        return ok;
+    }
+
+    private void recordRecentIp(String ip) {
+        if (!isValidIpv4(ip)) return;
+        synchronized (recentIps) {
+            recentIps.remove(ip);
+            recentIps.add(ip);
+            while (recentIps.size() > 6) {
+                recentIps.remove(0);
+            }
+        }
+    }
+
+    private boolean isRecentIp(String ip) {
+        synchronized (recentIps) {
+            return recentIps.contains(ip);
+        }
     }
 
     private void startInternetReset() {
@@ -644,12 +717,22 @@ public class MainActivity extends AppCompatActivity {
         isAutoReloading = false;
         isResetting = false;
         isHandlingError = false;
+        connectionErrorStreak = 0;
+        serverErrorStreak = 0;
         disarmWatchdog();
 
         final String prevPub = isValidIpv4(previousIp) ? previousIp : (isValidIpv4(currentIp) ? currentIp : "");
         final String prevLoc = !lastLocalIp.isEmpty() ? lastLocalIp : getCellularLocalIp();
+        recordRecentIp(prevPub);
+        android.util.Log.i("LinkPayRot", "reset_start prevPub=" + prevPub + " prevLoc=" + prevLoc);
 
         mainHandler.post(() -> {
+            try {
+                if (webView != null) {
+                    webView.stopLoading();
+                    webView.loadUrl("about:blank");
+                }
+            } catch (Exception ignored) {}
             setButtonsEnabled(false);
             progressBar.setVisibility(View.VISIBLE);
             tvStatus.setTextColor(Color.parseColor("#FFA500"));
@@ -657,8 +740,9 @@ public class MainActivity extends AppCompatActivity {
         });
 
         new Thread(() -> {
-            runInternetCycleRoot(2400, true, false);
-            mainHandler.post(() -> tvStatus.setText("Reconnecting 4G..."));
+            boolean rootOk = runInternetCycleRoot(2400, true, false);
+            rootDenied = !rootOk;
+            mainHandler.post(() -> tvStatus.setText(rootOk ? "Reconnecting 4G..." : "Root Denied! Check KernelSU"));
 
             for (int i = 0; i < 45; i++) {
                 try { Thread.sleep(500); } catch (InterruptedException ignored) {}
@@ -672,19 +756,23 @@ public class MainActivity extends AppCompatActivity {
                 try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
                 newIp = fetchPublicIp();
             }
+            android.util.Log.i("LinkPayRot", "attempt=0 loc=" + newLoc + " pub=" + newIp);
 
-            int[] retryDwells = new int[]{2800, 3400, 3800, 4200};
+            int[] retryDwells = new int[]{2800, 3400, 4000, 4600};
             for (int ipRetry = 1; ipRetry <= retryDwells.length; ipRetry++) {
                 boolean pubValid = isValidIpv4(newIp);
-                boolean pubChanged = pubValid && (prevPub.isEmpty() || !newIp.equals(prevPub));
+                boolean pubFresh = pubValid && (prevPub.isEmpty() || !newIp.equals(prevPub))
+                        && (ipRetry >= 4 || !isRecentIp(newIp));
                 boolean locUnchanged = !prevLoc.isEmpty() && !newLoc.isEmpty() && newLoc.equals(prevLoc);
-                if (pubChanged && !locUnchanged) {
+                if (pubFresh && !locUnchanged) {
                     break;
                 }
                 final int retryNum = ipRetry;
-                final String reason = !pubValid ? "IP Check Retry" : "Same IP! Retrying";
+                final String reason = !pubValid ? "IP Check Retry" : (newIp.equals(prevPub) ? "Same IP! Retrying" : "Recent IP! Retrying");
+                android.util.Log.w("LinkPayRot", "retry=" + retryNum + " reason=" + reason + " loc=" + newLoc + " pub=" + newIp);
                 mainHandler.post(() -> tvStatus.setText(reason + " (" + retryNum + "/" + retryDwells.length + ")..."));
-                runInternetCycleRoot(retryDwells[ipRetry - 1], false, ipRetry >= 2);
+                boolean rOk = runInternetCycleRoot(retryDwells[ipRetry - 1], false, true);
+                if (!rOk) rootDenied = true;
                 for (int i = 0; i < 45; i++) {
                     try { Thread.sleep(500); } catch (InterruptedException ignored) {}
                     if (isInternetAvailable()) break;
@@ -692,19 +780,22 @@ public class MainActivity extends AppCompatActivity {
                 try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
                 newLoc = getCellularLocalIp();
                 newIp = fetchPublicIp();
+                android.util.Log.i("LinkPayRot", "attempt=" + retryNum + " loc=" + newLoc + " pub=" + newIp);
             }
 
             if (isValidIpv4(newIp)) {
                 previousIp = newIp;
+                recordRecentIp(newIp);
             }
             if (!newLoc.isEmpty()) {
                 lastLocalIp = newLoc;
             }
             final String finalIp = newIp;
+            final boolean isRootBad = rootDenied;
             mainHandler.post(() -> {
                 currentIp = finalIp;
                 tvIp.setText("IP: " + finalIp);
-                Toast.makeText(MainActivity.this, "New IP: " + finalIp, Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, isRootBad ? "Root Error! Check KernelSU" : ("New IP: " + finalIp), Toast.LENGTH_SHORT).show();
                 isRotating = false;
                 setButtonsEnabled(true);
                 refreshIpAndLoad(true, false);
@@ -724,8 +815,28 @@ public class MainActivity extends AppCompatActivity {
             os.writeBytes(command + "\n");
             os.writeBytes("exit\n");
             os.flush();
-            return p.waitFor() == 0;
-        } catch (Exception ignored) {
+            os.close();
+            BufferedReader out = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            BufferedReader err = new BufferedReader(new InputStreamReader(p.getErrorStream()));
+            StringBuilder errBuf = new StringBuilder();
+            String line;
+            while ((line = out.readLine()) != null) {
+                if (!line.trim().isEmpty()) {
+                    android.util.Log.i("LinkPayRot", "su_out=" + line);
+                }
+            }
+            while ((line = err.readLine()) != null) {
+                if (!line.trim().isEmpty()) {
+                    errBuf.append(line).append(' ');
+                }
+            }
+            int rc = p.waitFor();
+            if (rc != 0 || errBuf.length() > 0) {
+                android.util.Log.w("LinkPayRot", "su rc=" + rc + " err=" + errBuf);
+            }
+            return rc == 0;
+        } catch (Exception e) {
+            android.util.Log.e("LinkPayRot", "su_ex=" + e.getMessage());
             return false;
         }
     }
@@ -770,6 +881,7 @@ public class MainActivity extends AppCompatActivity {
                     currentIp = ip;
                     if (isValidIpv4(ip)) {
                         previousIp = ip;
+                        recordRecentIp(ip);
                     }
                     tvIp.setText("IP: " + currentIp);
                 });
