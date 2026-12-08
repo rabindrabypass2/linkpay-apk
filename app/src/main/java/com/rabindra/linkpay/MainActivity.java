@@ -214,10 +214,6 @@ public class MainActivity extends AppCompatActivity {
                     String lower = url.toLowerCase(Locale.ROOT);
                     if (lower.contains("google.com/search") || lower.contains("google.co.in/search") || lower.contains("koekke.net")) {
                         triggerSearchGateReload();
-                        return;
-                    }
-                    if (lower.contains("mediafire.com")) {
-                        triggerDestinationCycle();
                     }
                 }
             }
