@@ -149,8 +149,43 @@
             return;
         }
         try {
-            var res = await fetch(actUrl, { method: 'POST', body: p, credentials: 'include', redirect: 'follow' });
+            var isGoLink = f.id === 'go-link' || /\/links\/go(?:[/?#]|$)/i.test(actUrl);
+            var fetchOpts = isGoLink
+                ? {
+                    method: 'POST',
+                    body: p.toString(),
+                    credentials: 'include',
+                    redirect: 'follow',
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    }
+                }
+                : { method: 'POST', body: p, credentials: 'include', redirect: 'follow' };
+            var res = await fetch(actUrl, fetchOpts);
             var html = await res.text();
+            if (isGoLink || (html && html.trim().charAt(0) === '{')) {
+                try {
+                    var j = JSON.parse(html);
+                    if (j && j.url) {
+                        st('Link Found! Opening...');
+                        location.href = j.url;
+                        return;
+                    }
+                    if (isGoLink && j && j.status === 'error') {
+                        st('Waiting 6s for link...');
+                        await new Promise(function (r) { setTimeout(r, 6000); });
+                        var res2 = await fetch(actUrl, fetchOpts);
+                        var html2 = await res2.text();
+                        var j2 = JSON.parse(html2);
+                        if (j2 && j2.url) {
+                            st('Link Found! Opening...');
+                            location.href = j2.url;
+                            return;
+                        }
+                    }
+                } catch (je) {}
+            }
             curUrl = res.url || actUrl;
             doc = new DOMParser().parseFromString(html, 'text/html');
         } catch (e) {
